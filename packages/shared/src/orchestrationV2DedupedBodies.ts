@@ -5,6 +5,7 @@ import {
   type NodeId,
   type OrchestrationV2Checkpoint,
   type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
@@ -181,4 +182,43 @@ export function restoreSnapshotBodies(
 ): OrchestrationV2ThreadProjection {
   const source = snapshotBodySource(projection);
   return mapLocalTurnItems(projection, (item) => restoreTurnItemBodies(item, source));
+}
+
+export function dedupeHistoryPageBodies(
+  page: OrchestrationV2ThreadHistoryPage,
+): OrchestrationV2ThreadHistoryPage {
+  if (page.subagents === undefined || page.subagents.length === 0) return page;
+  const subagents = new Map(page.subagents.map((subagent) => [subagent.id, subagent]));
+  let changed = false;
+  const items = page.items.map((row) => {
+    if (row.item.type !== "subagent") return row;
+    const next = dedupeSubagentBodies(row.item, subagents.get(row.item.subagentId));
+    if (next === row.item) return row;
+    changed = true;
+    return { ...row, item: next };
+  });
+  return changed ? { ...page, items } : page;
+}
+
+/** Call on every decoded history page before merging it into projection state. */
+export function restoreHistoryPageBodies(
+  page: OrchestrationV2ThreadHistoryPage,
+): OrchestrationV2ThreadHistoryPage {
+  if (page.subagents === undefined || page.subagents.length === 0) return page;
+  let subagents: Map<NodeId, OrchestrationV2Subagent> | undefined;
+  let changed = false;
+  const items = page.items.map((row) => {
+    if (
+      row.item.type !== "subagent" ||
+      (row.item.promptOmitted !== true && row.item.resultOmitted !== true)
+    ) {
+      return row;
+    }
+    subagents ??= new Map(page.subagents!.map((subagent) => [subagent.id, subagent]));
+    const next = restoreSubagentBodies(row.item, subagents.get(row.item.subagentId));
+    if (next === row.item) return row;
+    changed = true;
+    return { ...row, item: next };
+  });
+  return changed ? { ...page, items } : page;
 }

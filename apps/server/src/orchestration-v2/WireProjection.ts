@@ -1,15 +1,22 @@
-import type {
-  CheckpointId,
-  MessageId,
-  NodeId,
-  OrchestrationV2Checkpoint,
-  OrchestrationV2DomainEvent,
-  OrchestrationV2ContextHandoff,
-  OrchestrationV2StoredEvent,
-  OrchestrationV2Subagent,
-  OrchestrationV2ThreadProjection,
-  OrchestrationV2ThreadStreamItem,
-  OrchestrationV2TurnItem,
+import {
+  isOrchestrationV2WorkActive,
+  type CheckpointId,
+  type MessageId,
+  type NodeId,
+  type OrchestrationV2Checkpoint,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ContextHandoff,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderTurn,
+  type OrchestrationV2RunAttempt,
+  type OrchestrationV2RuntimeRequest,
+  type OrchestrationV2StoredEvent,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadHistoryPage,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadStreamItem,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import {
   dedupeSubagentBodies,
@@ -28,8 +35,24 @@ const MAX_WIRE_CHECKPOINT_FILES = 200;
 const MAX_DETAIL_STRING_BYTES = 32_768;
 const MAX_DYNAMIC_VALUE_BYTES = 16_384;
 const MAX_ON_DEMAND_BYTES = 256 * 1024;
+const MAX_WIRE_SUBAGENT_PROMPT_BYTES = 256;
+const MAX_WIRE_SUBAGENT_DETAIL_BYTES = 512;
 const TRUNCATION_MARKER = "\n… output truncated for transport";
 const TRUNCATION_MARKER_BYTES = Buffer.byteLength(TRUNCATION_MARKER, "utf8");
+const PREVIEW_ELLIPSIS = "…";
+const PREVIEW_ELLIPSIS_BYTES = Buffer.byteLength(PREVIEW_ELLIPSIS, "utf8");
+
+function previewUtf8(value: string, maxBytes: number): string {
+  if (value.length <= maxBytes && Buffer.byteLength(value, "utf8") <= maxBytes) {
+    return value;
+  }
+  const budget = maxBytes - PREVIEW_ELLIPSIS_BYTES;
+  const prefix = new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+    Buffer.from(value.slice(0, budget), "utf8").subarray(0, budget),
+    { stream: true },
+  );
+  return `${prefix}${PREVIEW_ELLIPSIS}`;
+}
 
 function truncateDetail(
   value: string | undefined,
@@ -345,6 +368,345 @@ export function projectDomainEventForWire(
       : event.type === "checkpoint.captured"
         ? { ...event, payload: capCheckpointFiles(event.payload) }
         : event;
+}
+
+function shouldKeepTurnItemNativeRef(
+  item: OrchestrationV2TurnItem,
+  keepNativeItemIds?: ReadonlySet<string>,
+): boolean {
+  const ref = item.nativeItemRef;
+  if (ref === null) return false;
+  if (
+    (item.type === "command_execution" ||
+      item.type === "dynamic_tool" ||
+      item.type === "subagent") &&
+    isOrchestrationV2WorkActive(item.status)
+  ) {
+    return true;
+  }
+  if (
+    item.type === "system_notice" &&
+    ref.driver === "claudeAgent" &&
+    ref.nativeId?.startsWith("usage-limit:") === true
+  ) {
+    return true;
+  }
+  if (item.type === "dynamic_tool" && item.toolName === "execute" && ref.driver === "opencode") {
+    return true;
+  }
+  return (
+    keepNativeItemIds !== undefined && ref.nativeId !== null && keepNativeItemIds.has(ref.nativeId)
+  );
+}
+
+function compactSubagentText(input: {
+  readonly status: OrchestrationV2Subagent["status"];
+  readonly title: string | null;
+  readonly prompt: string;
+  readonly progress?: string | undefined;
+  readonly result: string | null;
+}) {
+  const prompt =
+    !isOrchestrationV2WorkActive(input.status) &&
+    input.title !== null &&
+    input.title.trim().length > 0
+      ? ""
+      : previewUtf8(input.prompt, MAX_WIRE_SUBAGENT_PROMPT_BYTES);
+  const progress =
+    input.progress === undefined
+      ? undefined
+      : previewUtf8(input.progress, MAX_WIRE_SUBAGENT_DETAIL_BYTES);
+  const result =
+    input.result === null ? null : previewUtf8(input.result, MAX_WIRE_SUBAGENT_DETAIL_BYTES);
+  return { prompt, progress, result };
+}
+
+function compactTurnItemForWire(
+  item: OrchestrationV2TurnItem,
+  keepNativeItemIds?: ReadonlySet<string>,
+): OrchestrationV2TurnItem {
+  const stripRef =
+    item.nativeItemRef !== null && !shouldKeepTurnItemNativeRef(item, keepNativeItemIds);
+  if (item.type === "checkpoint") {
+    if (item.files.length === 0) {
+      return stripRef ? { ...item, nativeItemRef: null } : item;
+    }
+    let filesTotal = item.filesTotal;
+    if (filesTotal === undefined) {
+      let additions = 0;
+      let deletions = 0;
+      for (const file of item.files) {
+        additions += file.additions;
+        deletions += file.deletions;
+      }
+      filesTotal = { count: item.files.length, additions, deletions };
+    }
+    return {
+      ...item,
+      ...(stripRef ? { nativeItemRef: null } : {}),
+      files: [],
+      filesTotal,
+    };
+  }
+  if (item.type === "subagent") {
+    const next = compactSubagentText(item);
+    if (
+      !stripRef &&
+      next.prompt === item.prompt &&
+      next.progress === item.progress &&
+      next.result === item.result
+    ) {
+      return item;
+    }
+    return {
+      ...item,
+      ...(stripRef ? { nativeItemRef: null } : {}),
+      prompt: next.prompt,
+      ...(next.progress === undefined ? {} : { progress: next.progress }),
+      result: next.result,
+    };
+  }
+  return stripRef ? { ...item, nativeItemRef: null } : item;
+}
+
+function compactSubagentForWire(subagent: OrchestrationV2Subagent): OrchestrationV2Subagent {
+  const stripTaskRef =
+    subagent.nativeTaskRef !== null && !isOrchestrationV2WorkActive(subagent.status);
+  const next = compactSubagentText(subagent);
+  let workflow = subagent.workflow;
+  if (workflow !== undefined && workflow.agents.length > 0) {
+    let workflowChanged = false;
+    const agents = workflow.agents.map((agent) => {
+      const prompt =
+        agent.prompt === undefined
+          ? undefined
+          : previewUtf8(agent.prompt, MAX_WIRE_SUBAGENT_DETAIL_BYTES);
+      const result =
+        agent.result === undefined
+          ? undefined
+          : previewUtf8(agent.result, MAX_WIRE_SUBAGENT_DETAIL_BYTES);
+      if (prompt === agent.prompt && result === agent.result) return agent;
+      workflowChanged = true;
+      return {
+        ...agent,
+        ...(prompt === undefined ? {} : { prompt }),
+        ...(result === undefined ? {} : { result }),
+      };
+    });
+    if (workflowChanged) workflow = { ...workflow, agents };
+  }
+  if (
+    !stripTaskRef &&
+    next.prompt === subagent.prompt &&
+    next.progress === subagent.progress &&
+    next.result === subagent.result &&
+    workflow === subagent.workflow
+  ) {
+    return subagent;
+  }
+  return {
+    ...subagent,
+    ...(stripTaskRef ? { nativeTaskRef: null } : {}),
+    prompt: next.prompt,
+    ...(next.progress === undefined ? {} : { progress: next.progress }),
+    result: next.result,
+    ...(workflow === undefined ? {} : { workflow }),
+  };
+}
+
+function compactProviderThreadForWire(
+  thread: OrchestrationV2ProviderThread,
+): OrchestrationV2ProviderThread {
+  // Keep `nativeThreadRef` when stripping it would falsely match `isQueuedProviderThreadPlaceholder`.
+  const keepNativeThreadRef =
+    thread.status === "not_loaded" &&
+    thread.firstRunOrdinal === null &&
+    thread.providerSessionId === null;
+  const nativeThreadRef = keepNativeThreadRef ? thread.nativeThreadRef : null;
+  const nativeConversationHeadRef = null;
+  const currentMeta = thread.nativeMetadata;
+  const nextMeta =
+    currentMeta == null
+      ? currentMeta
+      : currentMeta.modelSelection === undefined
+        ? null
+        : Object.keys(currentMeta).length === 1
+          ? currentMeta
+          : { modelSelection: currentMeta.modelSelection };
+  if (
+    nativeThreadRef === thread.nativeThreadRef &&
+    nativeConversationHeadRef === thread.nativeConversationHeadRef &&
+    nextMeta === currentMeta
+  ) {
+    return thread;
+  }
+  return {
+    ...thread,
+    nativeThreadRef,
+    nativeConversationHeadRef,
+    ...(nextMeta === undefined ? {} : { nativeMetadata: nextMeta }),
+  };
+}
+
+function compactProviderTurnForWire(
+  turn: OrchestrationV2ProviderTurn,
+): OrchestrationV2ProviderTurn {
+  if (turn.nativeTurnRef === null && turn.nativeThreadRef === undefined) return turn;
+  const { nativeThreadRef: _nativeThreadRef, ...rest } = turn;
+  return { ...rest, nativeTurnRef: null };
+}
+
+function compactNodeForWire(node: OrchestrationV2ExecutionNode): OrchestrationV2ExecutionNode {
+  return node.nativeItemRef === null ? node : { ...node, nativeItemRef: null };
+}
+
+function compactRuntimeRequestForWire(
+  request: OrchestrationV2RuntimeRequest,
+): OrchestrationV2RuntimeRequest {
+  return request.nativeRequestRef === null ? request : { ...request, nativeRequestRef: null };
+}
+
+function compactRunAttemptForWire(attempt: OrchestrationV2RunAttempt): OrchestrationV2RunAttempt {
+  if (attempt.nativeThreadId === undefined) return attempt;
+  const { nativeThreadId: _nativeThreadId, ...rest } = attempt;
+  return rest;
+}
+
+function mapPreservingArray<T>(values: ReadonlyArray<T>, map: (value: T) => T): ReadonlyArray<T> {
+  let changed = false;
+  const next = values.map((value) => {
+    const mapped = map(value);
+    if (mapped !== value) changed = true;
+    return mapped;
+  });
+  return changed ? next : values;
+}
+
+/**
+ * Strips server-only refs/metadata and bounds display-only checkpoint/subagent wire fields for
+ * clients that opt into `compactWire`. Preserves shared object identity between `turnItems` and
+ * `visibleTurnItems` so `omitLocalVisibleTurnItems` stays exact.
+ */
+export function compactThreadProjectionForWire(
+  projection: OrchestrationV2ThreadProjection,
+): OrchestrationV2ThreadProjection {
+  let keepNativeItemIds: Set<string> | undefined;
+  for (const thread of projection.providerThreads) {
+    for (const task of thread.pendingBackgroundTasks ?? []) {
+      keepNativeItemIds ??= new Set();
+      keepNativeItemIds.add(task.taskId);
+      if (task.nativeItemId !== undefined) keepNativeItemIds.add(task.nativeItemId);
+    }
+  }
+
+  const mappedItems = new Map<OrchestrationV2TurnItem, OrchestrationV2TurnItem>();
+  const compactItemOnce = (item: OrchestrationV2TurnItem) => {
+    let next = mappedItems.get(item);
+    if (next === undefined) {
+      next = compactTurnItemForWire(item, keepNativeItemIds);
+      mappedItems.set(item, next);
+    }
+    return next;
+  };
+
+  const turnItems = mapPreservingArray(projection.turnItems, compactItemOnce);
+  const visibleTurnItems = mapPreservingArray(projection.visibleTurnItems, (row) => {
+    const item = compactItemOnce(row.item);
+    return item === row.item ? row : { ...row, item };
+  });
+  const attempts = mapPreservingArray(projection.attempts, compactRunAttemptForWire);
+  const nodes = mapPreservingArray(projection.nodes, compactNodeForWire);
+  const subagents = mapPreservingArray(projection.subagents, compactSubagentForWire);
+  const providerThreads = mapPreservingArray(
+    projection.providerThreads,
+    compactProviderThreadForWire,
+  );
+  const providerTurns = mapPreservingArray(projection.providerTurns, compactProviderTurnForWire);
+  const runtimeRequests = mapPreservingArray(
+    projection.runtimeRequests,
+    compactRuntimeRequestForWire,
+  );
+
+  if (
+    turnItems === projection.turnItems &&
+    visibleTurnItems === projection.visibleTurnItems &&
+    attempts === projection.attempts &&
+    nodes === projection.nodes &&
+    subagents === projection.subagents &&
+    providerThreads === projection.providerThreads &&
+    providerTurns === projection.providerTurns &&
+    runtimeRequests === projection.runtimeRequests
+  ) {
+    return projection;
+  }
+  return {
+    ...projection,
+    turnItems,
+    visibleTurnItems,
+    attempts,
+    nodes,
+    subagents,
+    providerThreads,
+    providerTurns,
+    runtimeRequests,
+  };
+}
+
+export function compactHistoryPageForWire(
+  page: OrchestrationV2ThreadHistoryPage,
+): OrchestrationV2ThreadHistoryPage {
+  const items = mapPreservingArray(page.items, (row) => {
+    const item = compactTurnItemForWire(row.item);
+    return item === row.item ? row : { ...row, item };
+  });
+  const subagents =
+    page.subagents === undefined
+      ? undefined
+      : mapPreservingArray(page.subagents, compactSubagentForWire);
+  if (items === page.items && subagents === page.subagents) return page;
+  return {
+    ...page,
+    items,
+    ...(subagents === undefined ? {} : { subagents }),
+  };
+}
+
+export function compactDomainEventForWire(
+  event: OrchestrationV2DomainEvent,
+): OrchestrationV2DomainEvent {
+  switch (event.type) {
+    case "turn-item.updated": {
+      const payload = compactTurnItemForWire(event.payload);
+      return payload === event.payload ? event : { ...event, payload };
+    }
+    case "subagent.updated": {
+      const payload = compactSubagentForWire(event.payload);
+      return payload === event.payload ? event : { ...event, payload };
+    }
+    case "provider-thread.updated": {
+      const payload = compactProviderThreadForWire(event.payload);
+      return payload === event.payload ? event : { ...event, payload };
+    }
+    case "provider-turn.updated": {
+      const payload = compactProviderTurnForWire(event.payload);
+      return payload === event.payload ? event : { ...event, payload };
+    }
+    case "node.updated": {
+      const payload = compactNodeForWire(event.payload);
+      return payload === event.payload ? event : { ...event, payload };
+    }
+    case "runtime-request.updated": {
+      const payload = compactRuntimeRequestForWire(event.payload);
+      return payload === event.payload ? event : { ...event, payload };
+    }
+    case "run-attempt.created":
+    case "run-attempt.updated": {
+      const payload = compactRunAttemptForWire(event.payload);
+      return payload === event.payload ? event : { ...event, payload };
+    }
+    default:
+      return event;
+  }
 }
 
 // Keyed on the stored event PubSub hands every subscriber, so all of them share one projection

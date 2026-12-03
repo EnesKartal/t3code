@@ -753,6 +753,7 @@ export const EnvironmentOrchestrationThreadBoundedSnapshotQuery = Schema.Struct(
   compactTurnItems: Schema.optionalKey(Schema.String),
   dedupeBodies: Schema.optionalKey(Schema.String),
   compactIds: Schema.optionalKey(Schema.String),
+  compactWire: Schema.optionalKey(Schema.String),
 });
 
 export const EnvironmentOrchestrationThreadHistoryQuery = Schema.Struct({
@@ -765,7 +766,9 @@ export const EnvironmentOrchestrationThreadHistoryQuery = Schema.Struct({
    * target far back comes as the page around it, marked `detached`.
    */
   detach: Schema.optionalKey(Schema.String),
+  dedupeBodies: Schema.optionalKey(Schema.String),
   compactIds: Schema.optionalKey(Schema.String),
+  compactWire: Schema.optionalKey(Schema.String),
 });
 
 const EnvironmentOrchestrationThreadHistoryErrors = [

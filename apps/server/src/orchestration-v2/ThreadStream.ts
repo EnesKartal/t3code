@@ -24,6 +24,7 @@ import {
 } from "./threadHistoryPaging.ts";
 import {
   capProjectionCheckpointFilesForWire,
+  compactThreadProjectionForWire,
   projectThreadProjectionForWire,
 } from "./WireProjection.ts";
 
@@ -61,11 +62,14 @@ export function boundedSnapshotResponseFields(input: {
   readonly compactTurnItems: boolean;
   readonly dedupeBodies: boolean;
   readonly compactIds: boolean;
+  readonly compactWire?: boolean;
 }) {
   const { bounded } = input;
+  const compactWire = input.compactWire === true;
   const capped = capProjectionCheckpointFilesForWire(bounded.projection);
+  const slimmed = compactWire ? compactThreadProjectionForWire(capped) : capped;
   // Dedupe keeps shared items one object, which the compaction's identity check needs.
-  const projection = input.dedupeBodies ? dedupeSnapshotBodies(capped) : capped;
+  const projection = input.dedupeBodies ? dedupeSnapshotBodies(slimmed) : slimmed;
   const compactProjection = input.compactTurnItems ? omitLocalVisibleTurnItems(projection) : null;
   return {
     projection: compactProjection ?? projection,
@@ -74,6 +78,7 @@ export function boundedSnapshotResponseFields(input: {
     latestLocalTurnOrdinal: bounded.latestLocalTurnOrdinal,
     ...(compactProjection === null ? {} : { turnItemsOmitLocalVisible: true as const }),
     ...(input.compactIds ? { idTable: true as const } : {}),
+    ...(compactWire ? { compactWire: true as const } : {}),
   };
 }
 
@@ -83,10 +88,13 @@ export function buildBoundedThreadStreamSnapshot(input: {
   readonly compactTurnItems?: boolean;
   readonly dedupeBodies?: boolean;
   readonly compactIds?: boolean;
+  readonly compactWire?: boolean;
 }): ThreadSnapshotStreamItem {
+  const compactWire = input.compactWire === true;
   const bounded = buildBoundedThreadProjection({
     snapshotSequence: input.snapshotSequence,
     projection: projectThreadProjectionForWire(input.projection),
+    pruneOffWindowMessages: compactWire,
   });
   return {
     kind: "snapshot",
@@ -96,6 +104,7 @@ export function buildBoundedThreadStreamSnapshot(input: {
       compactTurnItems: input.compactTurnItems === true,
       dedupeBodies: input.dedupeBodies === true,
       compactIds: input.compactIds === true,
+      compactWire,
     }),
   };
 }

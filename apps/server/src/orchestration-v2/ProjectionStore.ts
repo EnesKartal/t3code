@@ -59,6 +59,7 @@ import type {
 import {
   IDLE_COMPACTION_TEXT,
   idleCompactionOf,
+  isProviderNativeSubagentThread,
   isQueuedProviderThreadPlaceholder,
   OrchestrationV2AppThreadJson as OrchestrationV2AppThreadJsonSchema,
   OrchestrationV2CheckpointJson as OrchestrationV2CheckpointJsonSchema,
@@ -908,6 +909,7 @@ export interface ProjectionStoreV2Shape {
       readonly rowLimit: number;
       readonly userTurnLimit?: number | undefined;
       readonly deferWork?: boolean | undefined;
+      readonly pruneOffWindowMessages?: boolean | undefined;
       readonly anchorItemId?: TurnItemId | undefined;
       readonly anchorThreadId?: ThreadId | undefined;
       readonly requiredRunId?: RunId | undefined;
@@ -4339,8 +4341,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 FROM latest_owner AS owner
               `;
 
+        const thread = yield* decodeThreadPayload(threadRow.payload_json);
         const [
-          thread,
           runRows,
           attemptRows,
           nodeRows,
@@ -4356,7 +4358,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           contextHandoffRows,
           contextTransferRows,
         ] = yield* Effect.all([
-          decodeThreadPayload(threadRow.payload_json),
           (fields !== undefined && !fields.includes("runs")) ||
           (window === undefined &&
             (matchesNothing(filter?.runIds) ||
@@ -4762,7 +4763,63 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     filter?.recentMessageLimit === undefined ? rows : rows.toReversed(),
                   ),
                 )
-              : sql<PayloadRow>`
+              : window.pruneOffWindowMessages === true
+                ? sql<PayloadRow>`
+                -- Compact snapshots drop off-window completed assistant prose from running turns.
+                SELECT payload_json FROM (
+                  SELECT message.payload_json, message.created_at, message.message_id
+                  FROM json_each(${cohortMessageIds}) AS wanted
+                  CROSS JOIN orchestration_v2_projection_messages AS message
+                    ON message.message_id = wanted.value
+                  WHERE message.thread_id = ${threadId}
+                  UNION
+                  SELECT message.payload_json, message.created_at, message.message_id
+                  FROM orchestration_v2_projection_runs AS run
+                  CROSS JOIN orchestration_v2_projection_messages AS message
+                    ON message.run_id = run.run_id
+                  WHERE run.thread_id = ${threadId}
+                    AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                    AND message.thread_id = ${threadId}
+                    AND (
+                      message.role = 'user'
+                      OR message.streaming = 1
+                      OR message.message_id = json_extract(run.payload_json, '$.userMessageId')
+                      OR json_extract(message.payload_json, '$.delegatedCompletion') IS NOT NULL
+                      OR json_extract(message.payload_json, '$.workflowScript') = 1
+                      OR message.message_id = (
+                        SELECT latest_assistant.message_id
+                        FROM orchestration_v2_projection_messages AS latest_assistant
+                        WHERE latest_assistant.thread_id = ${threadId}
+                          AND latest_assistant.run_id = run.run_id
+                          AND latest_assistant.role = 'assistant'
+                        ORDER BY latest_assistant.created_at DESC, latest_assistant.message_id DESC
+                        LIMIT 1
+                      )
+                    )
+                  UNION
+                  SELECT message.payload_json, message.created_at, message.message_id
+                  FROM orchestration_v2_projection_runs AS run
+                  CROSS JOIN orchestration_v2_projection_messages AS message
+                    ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
+                  WHERE run.thread_id = ${threadId}
+                    AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                    AND message.thread_id = ${threadId}
+                  ${
+                    isProviderNativeSubagentThread(thread)
+                      ? sql`UNION
+                  SELECT payload_json, created_at, message_id FROM (
+                    SELECT message.payload_json, message.created_at, message.message_id
+                    FROM orchestration_v2_projection_messages AS message
+                    WHERE message.thread_id = ${threadId} AND message.role = 'user'
+                    ORDER BY message.created_at ASC, message.message_id ASC
+                    LIMIT 1
+                  )`
+                      : sql``
+                  }
+                )
+                ORDER BY created_at ASC, message_id ASC
+              `
+                : sql<PayloadRow>`
                 -- Look the window's messages up by key and the live runs' by run. One filter
                 -- over the thread reads every message the thread ever had.
                 SELECT payload_json FROM (
@@ -8748,6 +8805,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               rowLimit: options.rowLimit,
               userTurnLimit: options.userTurnLimit,
               deferWork: options.deferWork,
+              pruneOffWindowMessages: options.pruneOffWindowMessages,
               ...(historyAnchor?.threadId === threadId
                 ? { anchorItemId: historyAnchor.itemId }
                 : {}),

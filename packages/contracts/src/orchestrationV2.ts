@@ -4360,6 +4360,18 @@ export const OrchestrationV2ArchivedShellSnapshot = Schema.Struct({
 });
 export type OrchestrationV2ArchivedShellSnapshot = typeof OrchestrationV2ArchivedShellSnapshot.Type;
 
+/**
+ * Server-side only: set it on a response for a client that opted in, and the
+ * `withRecordIdTable` codec sends that response with an ID table.
+ */
+const IdTableMarker = Schema.optionalKey(Schema.Literal(true));
+
+/**
+ * Server-side only: set it on a response for a client that opted in, and the
+ * codec sends the compact wire form (`cw: 1`).
+ */
+const CompactWireMarker = Schema.optionalKey(Schema.Literal(true));
+
 export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
   commandId: CommandId,
   creationSource: Schema.optional(OrchestrationV2CreationSource),
@@ -4380,16 +4392,26 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
       attachments: Schema.Array(ChatAttachment),
     }),
   ),
+  acceptCompactTurnItems: Schema.optionalKey(Schema.Boolean),
+  acceptDedupedBodies: Schema.optionalKey(Schema.Boolean),
+  acceptCompactIds: Schema.optionalKey(Schema.Boolean),
+  acceptCompactWire: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2ThreadLaunchInput = typeof OrchestrationV2ThreadLaunchInput.Type;
 
-export const OrchestrationV2ThreadLaunchResult = Schema.Struct({
-  threadId: ThreadId,
-  projection: OrchestrationV2ThreadProjection,
-  resumed: Schema.Boolean,
-  /** The initial message's commit sequence. Older servers omit it. */
-  sequence: Schema.optionalKey(NonNegativeInt),
-});
+export const OrchestrationV2ThreadLaunchResult = withRecordIdTable(
+  Schema.Struct({
+    threadId: ThreadId,
+    projection: OrchestrationV2ThreadProjection,
+    resumed: Schema.Boolean,
+    /** The initial message's commit sequence. Older servers omit it. */
+    sequence: Schema.optionalKey(NonNegativeInt),
+    turnItemsOmitLocalVisible: Schema.optionalKey(Schema.Literal(true)),
+    idTable: IdTableMarker,
+    compactWire: CompactWireMarker,
+  }),
+  () => "projection",
+);
 export type OrchestrationV2ThreadLaunchResult = typeof OrchestrationV2ThreadLaunchResult.Type;
 
 export const OrchestrationV2DispatchCommandResult = Schema.Struct({
@@ -4399,6 +4421,7 @@ export type OrchestrationV2DispatchCommandResult = typeof OrchestrationV2Dispatc
 
 export const OrchestrationV2GetThreadProjectionInput = Schema.Struct({
   threadId: ThreadId,
+  acceptCompactWire: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2GetThreadProjectionInput =
   typeof OrchestrationV2GetThreadProjectionInput.Type;
@@ -4536,14 +4559,9 @@ export const OrchestrationV2SubscribeThreadInput = Schema.Struct({
   acceptCompactIds: Schema.optionalKey(Schema.Boolean),
   /** The client applies incremental text-delta items for streaming text, reasoning, and plans. */
   acceptTextDeltas: Schema.optionalKey(Schema.Boolean),
+  acceptCompactWire: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2SubscribeThreadInput = typeof OrchestrationV2SubscribeThreadInput.Type;
-
-/**
- * Server-side only: set it on a response for a client that opted in, and the
- * `withRecordIdTable` codec sends that response with an ID table.
- */
-const IdTableMarker = Schema.optionalKey(Schema.Literal(true));
 
 export const OrchestrationV2ThreadDetailSnapshot = Schema.Struct({
   snapshotSequence: NonNegativeInt,
@@ -4570,6 +4588,7 @@ export const OrchestrationV2ThreadBoundedSnapshot = withRecordIdTable(
      */
     turnItemsOmitLocalVisible: Schema.optionalKey(Schema.Literal(true)),
     idTable: IdTableMarker,
+    compactWire: CompactWireMarker,
   }),
   () => "projection",
 );
@@ -4592,6 +4611,7 @@ export const OrchestrationV2ThreadHistoryPage = withRecordIdTable(
     /** The page ends before the request's cursor: rows between them are not in it. */
     detached: Schema.optionalKey(Schema.Literal(true)),
     idTable: IdTableMarker,
+    compactWire: CompactWireMarker,
   }),
   () => null,
 );
@@ -4694,6 +4714,7 @@ export const OrchestrationV2ThreadStreamItem = withRecordIdTable(
       latestLocalTurnOrdinal: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
       turnItemsOmitLocalVisible: Schema.optionalKey(Schema.Literal(true)),
       idTable: IdTableMarker,
+      compactWire: CompactWireMarker,
     }),
     Schema.Struct({
       kind: Schema.Literal("event"),

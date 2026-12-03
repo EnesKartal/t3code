@@ -6,6 +6,10 @@ import {
   ContextHandoffId,
   ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
+  RuntimeRequestId,
   NodeId,
   EventId,
   ProjectId,
@@ -15,6 +19,7 @@ import {
   TurnItemId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2StoredEvent,
+  type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
   OrchestrationV2TurnItem,
@@ -24,8 +29,16 @@ import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
+import { omitLocalVisibleTurnItems } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
+import {
+  dedupeHistoryPageBodies,
+  restoreHistoryPageBodies,
+} from "@t3tools/shared/orchestrationV2DedupedBodies";
 import { coalesceLiveUpdatedEvents } from "./ThreadLiveEventCoalescer.ts";
 import {
+  compactDomainEventForWire,
+  compactHistoryPageForWire,
+  compactThreadProjectionForWire,
   makeLiveBodyDeduper,
   projectTurnItemForWire,
   projectTurnItemForDetail,
@@ -617,5 +630,438 @@ describe("live body deduper", () => {
     const delivered = [message(1, "Hel"), mismatched, fallbackReply].map(dedupe);
 
     expect(delivered[2]).toBe(fallbackReply);
+  });
+});
+
+describe("compact wire projection", () => {
+  const ref = (driver: string, nativeId: string) => ({
+    driver: ProviderDriverKind.make(driver),
+    nativeId,
+    strength: "strong" as const,
+  });
+
+  it("strips server-only refs/metadata while preserving every client-read invariant and shared item identity", () => {
+    const checkpointFiles = [
+      { path: "src/a.ts", kind: "modified", additions: 4, deletions: 2 },
+      { path: "src/b.ts", kind: "added", additions: 10, deletions: 0 },
+    ];
+    const completedCommand: OrchestrationV2TurnItem = {
+      ...base,
+      id: TurnItemId.make("cmd-completed"),
+      type: "command_execution",
+      nativeItemRef: ref("claudeAgent", "toolu_done"),
+      input: "ls",
+    };
+    const runningCommand: OrchestrationV2TurnItem = {
+      ...base,
+      id: TurnItemId.make("cmd-running"),
+      type: "command_execution",
+      status: "running",
+      nativeItemRef: ref("claudeAgent", "toolu_active"),
+      input: "vp run dev",
+    };
+    const streamingAssistant: OrchestrationV2TurnItem = {
+      ...base,
+      id: TurnItemId.make("msg-streaming"),
+      type: "assistant_message",
+      status: "running",
+      nativeItemRef: ref("claudeAgent", "msg_stream"),
+      messageId: MessageId.make("m-stream"),
+      text: "Working",
+      streaming: true,
+    };
+    const usageLimitNotice: OrchestrationV2TurnItem = {
+      ...base,
+      id: TurnItemId.make("notice-limit"),
+      type: "system_notice",
+      nativeItemRef: ref("claudeAgent", "usage-limit:123"),
+      message: "Limit reached",
+    };
+    const opencodeExecute: OrchestrationV2TurnItem = {
+      ...base,
+      id: TurnItemId.make("tool-opencode"),
+      type: "dynamic_tool",
+      toolName: "execute",
+      nativeItemRef: ref("opencode", "exec_1"),
+      input: { code: "1 + 1" },
+    };
+    const pendingTaskItem: OrchestrationV2TurnItem = {
+      ...base,
+      id: TurnItemId.make("cmd-pending-task"),
+      type: "command_execution",
+      status: "completed",
+      nativeItemRef: ref("claudeAgent", "bg_task_1"),
+      input: "tail -f log",
+    };
+    const checkpointItem: OrchestrationV2TurnItem = {
+      ...base,
+      id: TurnItemId.make("item-cp"),
+      type: "checkpoint",
+      checkpointId: CheckpointId.make("cp-1"),
+      scopeId: CheckpointScopeId.make("scope-1"),
+      nativeItemRef: ref("codex", "cp_ref"),
+      files: checkpointFiles,
+    };
+    const completedSubagentItem: OrchestrationV2TurnItem = {
+      ...base,
+      id: TurnItemId.make("item-sub-done"),
+      type: "subagent",
+      status: "completed",
+      title: "Explore repo",
+      subagentId: NodeId.make("sub-done"),
+      origin: "provider_native",
+      driver: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      childThreadId: null,
+      nativeItemRef: ref("claudeAgent", "sub_ref_done"),
+      prompt: "P".repeat(2_000),
+      progress: "G".repeat(1_000),
+      result: "R".repeat(3_000),
+    };
+    const runningSubagentItem: OrchestrationV2TurnItem = {
+      ...base,
+      id: TurnItemId.make("item-sub-live"),
+      type: "subagent",
+      status: "running",
+      title: null,
+      subagentId: NodeId.make("sub-live"),
+      origin: "provider_native",
+      driver: ProviderDriverKind.make("claudeAgent"),
+      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      childThreadId: null,
+      nativeItemRef: ref("claudeAgent", "sub_ref_live"),
+      prompt: "Q".repeat(1_000),
+      result: null,
+    };
+
+    const items = [
+      completedCommand,
+      runningCommand,
+      streamingAssistant,
+      usageLimitNotice,
+      opencodeExecute,
+      pendingTaskItem,
+      checkpointItem,
+      completedSubagentItem,
+      runningSubagentItem,
+    ];
+    const modelSelection = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      model: "claude-sonnet-4-6",
+    };
+    const projection = {
+      thread: { id: base.threadId },
+      runs: [],
+      attempts: [
+        {
+          id: RunAttemptId.make("att-1"),
+          nativeThreadId: "native-thread-xyz",
+          runId: RunId.make("run-1"),
+          attemptOrdinal: 1,
+          rootNodeId: NodeId.make("node-1"),
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          providerThreadId: ProviderThreadId.make("pt-1"),
+          providerTurnId: null,
+          reason: "initial",
+          status: "completed",
+          startedAt: base.startedAt,
+          completedAt: base.completedAt,
+        },
+      ],
+      nodes: [
+        {
+          id: NodeId.make("node-1"),
+          threadId: base.threadId,
+          runId: null,
+          parentNodeId: null,
+          rootNodeId: NodeId.make("node-1"),
+          kind: "root_turn",
+          status: "completed",
+          countsForRun: true,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: ref("claudeAgent", "node_ref"),
+          runtimeRequestId: null,
+          checkpointScopeId: null,
+          startedAt: base.startedAt,
+          completedAt: base.completedAt,
+        },
+      ],
+      subagents: [
+        {
+          id: NodeId.make("sub-done"),
+          threadId: base.threadId,
+          runId: RunId.make("run-1"),
+          parentNodeId: NodeId.make("node-1"),
+          origin: "provider_native",
+          createdBy: "agent",
+          driver: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: ref("claudeAgent", "task_done"),
+          prompt: "P".repeat(2_000),
+          title: "Explore repo",
+          model: null,
+          status: "completed",
+          progress: "G".repeat(1_000),
+          result: "R".repeat(3_000),
+          startedAt: base.startedAt,
+          completedAt: base.completedAt,
+          updatedAt: base.updatedAt,
+        },
+        {
+          id: NodeId.make("sub-live"),
+          threadId: base.threadId,
+          runId: RunId.make("run-1"),
+          parentNodeId: NodeId.make("node-1"),
+          origin: "provider_native",
+          createdBy: "agent",
+          driver: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: ref("claudeAgent", "task_live"),
+          prompt: "Q".repeat(1_000),
+          title: null,
+          model: null,
+          status: "running",
+          result: null,
+          startedAt: base.startedAt,
+          completedAt: null,
+          updatedAt: base.updatedAt,
+        },
+      ],
+      providerSessions: [],
+      providerThreads: [
+        {
+          id: ProviderThreadId.make("pt-active"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          providerSessionId: ProviderSessionId.make("sess-1"),
+          appThreadId: base.threadId,
+          ownerNodeId: null,
+          nativeThreadRef: ref("claudeAgent", "native_t1"),
+          nativeConversationHeadRef: ref("claudeAgent", "head_1"),
+          status: "active",
+          firstRunOrdinal: 1,
+          lastRunOrdinal: 1,
+          handoffIds: [],
+          forkedFrom: null,
+          pendingBackgroundTasks: [{ kind: "command", taskId: "bg_task_1" }],
+          contextUsage: null,
+          nativeMetadata: {
+            modelSelection,
+            claudeDeliveredAppContext: { note: "huge-digest" },
+          },
+          goal: null,
+          createdAt: base.startedAt,
+          updatedAt: base.updatedAt,
+        },
+        {
+          id: ProviderThreadId.make("pt-not-loaded-with-ref"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+          providerSessionId: null,
+          appThreadId: base.threadId,
+          ownerNodeId: null,
+          nativeThreadRef: ref("claudeAgent", "native_keep_non_placeholder"),
+          nativeConversationHeadRef: ref("claudeAgent", "head_2"),
+          status: "not_loaded",
+          firstRunOrdinal: null,
+          lastRunOrdinal: null,
+          handoffIds: [],
+          forkedFrom: null,
+          pendingBackgroundTasks: [],
+          contextUsage: null,
+          nativeMetadata: { cursorStoreCwd: "/tmp/cwd" },
+          goal: null,
+          createdAt: base.startedAt,
+          updatedAt: base.updatedAt,
+        },
+      ],
+      providerTurns: [
+        {
+          id: ProviderTurnId.make("turn-1"),
+          providerThreadId: ProviderThreadId.make("pt-active"),
+          nodeId: NodeId.make("node-1"),
+          runAttemptId: null,
+          nativeTurnRef: ref("claudeAgent", "turn_ref"),
+          nativeThreadRef: ref("claudeAgent", "thread_ref"),
+          ordinal: 1,
+          status: "completed",
+          startedAt: base.startedAt,
+          completedAt: base.completedAt,
+        },
+      ],
+      runtimeRequests: [
+        {
+          id: RuntimeRequestId.make("rr-1"),
+          nodeId: NodeId.make("node-1"),
+          providerTurnId: null,
+          nativeRequestRef: ref("claudeAgent", "req_ref"),
+          kind: "command",
+          status: "resolved",
+          responseCapability: { type: "message" },
+          createdAt: base.startedAt,
+          resolvedAt: base.completedAt,
+        },
+      ],
+      messages: [],
+      plans: [],
+      turnItems: items,
+      checkpointScopes: [],
+      checkpoints: [
+        {
+          id: CheckpointId.make("cp-1"),
+          threadId: base.threadId,
+          scopeId: CheckpointScopeId.make("scope-1"),
+          runId: null,
+          nodeId: NodeId.make("node-1"),
+          parentCheckpointId: null,
+          ordinalWithinScope: 1,
+          appRunOrdinal: 1,
+          ref: CheckpointRef.make("refs/t3/cp-1"),
+          status: "ready",
+          files: checkpointFiles,
+          capturedAt: base.updatedAt,
+        },
+      ],
+      contextHandoffs: [],
+      contextTransfers: [],
+      visibleTurnItems: items.map((item, position) => ({
+        position,
+        visibility: "local" as const,
+        sourceThreadId: base.threadId,
+        sourceItemId: item.id,
+        item,
+      })),
+      updatedAt: base.updatedAt,
+    } as unknown as OrchestrationV2ThreadProjection;
+
+    const compacted = compactThreadProjectionForWire(projection);
+
+    // Shared object identity stays intact for `omitLocalVisibleTurnItems`.
+    expect(omitLocalVisibleTurnItems(compacted)?.turnItems).toEqual([]);
+    expect(compacted.turnItems[0]!.nativeItemRef).toBeNull();
+    expect(compacted.turnItems[1]!.nativeItemRef).toEqual(runningCommand.nativeItemRef);
+    expect(compacted.turnItems[2]!.nativeItemRef).toBeNull();
+    expect(compacted.turnItems[3]!.nativeItemRef).toEqual(usageLimitNotice.nativeItemRef);
+    expect(compacted.turnItems[4]!.nativeItemRef).toEqual(opencodeExecute.nativeItemRef);
+    expect(compacted.turnItems[5]!.nativeItemRef).toEqual(pendingTaskItem.nativeItemRef);
+    // Checkpoint turn items drop files with totals; projection checkpoints keep files intact.
+    expect(compacted.turnItems[6]).toMatchObject({
+      type: "checkpoint",
+      nativeItemRef: null,
+      files: [],
+      filesTotal: { count: 2, additions: 14, deletions: 2 },
+    });
+    expect(compacted.checkpoints[0]!.files).toEqual(checkpointFiles);
+    // Subagent prompt/result bounded identically on turn items and records.
+    const doneSubItem = compacted.turnItems[7]!;
+    expect(doneSubItem.type === "subagent" ? doneSubItem.prompt : null).toBe("");
+    expect(
+      Buffer.byteLength(doneSubItem.type === "subagent" ? (doneSubItem.result ?? "") : ""),
+    ).toBeLessThanOrEqual(512);
+    expect(compacted.subagents[0]!.nativeTaskRef).toBeNull();
+    expect(compacted.subagents[0]!.prompt).toBe("");
+    expect(compacted.subagents[1]!.nativeTaskRef).toEqual(projection.subagents[1]!.nativeTaskRef);
+    expect(Buffer.byteLength(compacted.subagents[1]!.prompt)).toBeLessThanOrEqual(256);
+    // Server-internal metadata stripped on threads/turns/nodes/requests/attempts.
+    expect(compacted.providerThreads[0]!.nativeThreadRef).toBeNull();
+    expect(compacted.providerThreads[0]!.nativeConversationHeadRef).toBeNull();
+    expect(compacted.providerThreads[0]!.nativeMetadata).toEqual({ modelSelection });
+    expect(compacted.providerThreads[1]!.nativeThreadRef).toEqual(
+      projection.providerThreads[1]!.nativeThreadRef,
+    );
+    expect(compacted.providerThreads[1]!.nativeMetadata).toBeNull();
+    expect(compacted.providerTurns[0]!.nativeTurnRef).toBeNull();
+    expect(compacted.providerTurns[0]!.nativeThreadRef).toBeUndefined();
+    expect(compacted.nodes[0]!.nativeItemRef).toBeNull();
+    expect(compacted.runtimeRequests[0]!.nativeRequestRef).toBeNull();
+    expect(compacted.attempts[0]!.nativeThreadId).toBeUndefined();
+  });
+
+  it("compacts history pages cleanly alongside body dedupe and compacts live domain events", () => {
+    const subagentId = NodeId.make("sub-history");
+    const subagentItem: OrchestrationV2TurnItem = {
+      ...base,
+      id: TurnItemId.make("item-sub-history"),
+      type: "subagent",
+      status: "completed",
+      title: "Audit",
+      subagentId,
+      origin: "app_owned",
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      childThreadId: null,
+      nativeItemRef: ref("codex", "toolu_hist"),
+      prompt: "Prompt ".repeat(500),
+      result: "Result ".repeat(500),
+    };
+    const page = {
+      snapshotSequence: 8,
+      items: [
+        {
+          position: 0,
+          visibility: "local" as const,
+          sourceThreadId: base.threadId,
+          sourceItemId: subagentItem.id,
+          item: subagentItem,
+        },
+      ],
+      nextCursor: null,
+      hasMoreHistory: false,
+      subagents: [
+        {
+          id: subagentId,
+          threadId: base.threadId,
+          runId: null,
+          parentNodeId: NodeId.make("root"),
+          origin: "app_owned" as const,
+          createdBy: "agent" as const,
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: ref("codex", "task_hist"),
+          prompt: "Prompt ".repeat(500),
+          title: "Audit",
+          model: null,
+          status: "completed" as const,
+          result: "Result ".repeat(500),
+          startedAt: base.startedAt,
+          completedAt: base.completedAt,
+          updatedAt: base.updatedAt,
+        },
+      ],
+    } satisfies OrchestrationV2ThreadHistoryPage;
+
+    const compacted = compactHistoryPageForWire(page);
+    const deduped = dedupeHistoryPageBodies(compacted);
+    expect(deduped.items[0]!.item).toMatchObject({
+      nativeItemRef: null,
+      prompt: "",
+      result: null,
+      resultOmitted: true,
+    });
+    expect(restoreHistoryPageBodies(deduped)).toEqual(compacted);
+
+    const liveEvent: OrchestrationV2DomainEvent = {
+      id: EventId.make("ev-sub"),
+      type: "turn-item.updated",
+      threadId: base.threadId,
+      occurredAt: base.updatedAt,
+      payload: subagentItem,
+    };
+    const compactLive = compactDomainEventForWire(liveEvent);
+    expect(
+      compactLive.type === "turn-item.updated" ? compactLive.payload.nativeItemRef : "x",
+    ).toBeNull();
+    expect(
+      compactLive.type === "turn-item.updated" && compactLive.payload.type === "subagent"
+        ? compactLive.payload.prompt
+        : "x",
+    ).toBe("");
   });
 });

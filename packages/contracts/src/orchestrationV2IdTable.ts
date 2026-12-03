@@ -1,6 +1,8 @@
 import * as Schema from "effect/Schema";
 import * as SchemaGetter from "effect/SchemaGetter";
 
+import { compactWireContainer, expandCompactWireContainer } from "./orchestrationV2CompactWire.ts";
+
 /**
  * Opt-in wire form: on each record (top-level array element, top-level object, or `item`), values
  * under `id`, `*Id`, and `*Ids` index the response's `ids` table. Both peers must apply this exact
@@ -101,24 +103,42 @@ export const withRecordIdTable = <S extends Schema.Top>(
   return ParsedJson.pipe(
     Schema.decodeTo(codec, {
       decode: SchemaGetter.transform((raw: unknown): Encoded => {
-        if (!isObject(raw) || !Array.isArray(raw.ids)) return raw as Encoded;
-        // Consumed on the parsed object itself, so decoding it again is a no-op.
-        const ids: ReadonlyArray<unknown> = raw.ids;
-        delete raw.ids;
+        if (!isObject(raw)) return raw as Encoded;
+        const ids = Array.isArray(raw.ids) ? raw.ids : null;
+        const hasCompactWire = raw.cw === 1;
+        if (ids === null && !hasCompactWire) return raw as Encoded;
         const key = container(raw);
         const target = key === null ? raw : key === undefined ? undefined : raw[key];
-        if (isObject(target)) expandRecordIds(target, ids);
+        if (ids !== null) {
+          // Consumed on the parsed object itself, so decoding it again is a no-op.
+          delete raw.ids;
+          if (isObject(target)) expandRecordIds(target, ids);
+        }
+        if (hasCompactWire) {
+          delete raw.cw;
+          if (isObject(target)) expandCompactWireContainer(target);
+        }
         return raw as Encoded;
       }),
       encode: SchemaGetter.transform((encoded: Encoded): unknown => {
-        if (!isObject(encoded) || encoded.idTable !== true) return encoded;
-        const { idTable: _idTable, ...rest } = encoded;
+        if (!isObject(encoded)) return encoded;
+        const useCompactWire = encoded.compactWire === true;
+        const useIdTable = encoded.idTable === true;
+        if (!useCompactWire && !useIdTable) return encoded;
+        const { idTable: _idTable, compactWire: _compactWire, ...rest } = encoded;
         const key = container(rest);
+        if (key === undefined) return rest;
+        const rawTarget = key === null ? rest : rest[key];
+        if (!isObject(rawTarget)) return rest;
+        const compacted = useCompactWire ? compactWireContainer(rawTarget) : rawTarget;
+        if (!useIdTable) {
+          return key === null ? { ...compacted, cw: 1 } : { ...rest, [key]: compacted, cw: 1 };
+        }
         const ids: Array<string | number> = [];
-        if (key === null) return { ...internRecordIds(rest, ids), ids };
-        const target = key === undefined ? undefined : rest[key];
-        if (key === undefined || !isObject(target)) return rest;
-        return { ...rest, [key]: internRecordIds(target, ids), ids };
+        const interned = internRecordIds(compacted, ids);
+        return key === null
+          ? { ...interned, ids, ...(useCompactWire ? { cw: 1 } : {}) }
+          : { ...rest, [key]: interned, ids, ...(useCompactWire ? { cw: 1 } : {}) };
       }),
     }),
   );

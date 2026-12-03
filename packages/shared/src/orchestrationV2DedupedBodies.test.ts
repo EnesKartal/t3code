@@ -4,6 +4,7 @@ import {
   MessageId,
   NodeId,
   ThreadId,
+  type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadProjection,
   TurnItemId,
   type OrchestrationV2Subagent,
@@ -16,7 +17,9 @@ import {
   omitLocalVisibleTurnItems,
 } from "./orchestrationV2BoundedSnapshot.ts";
 import {
+  dedupeHistoryPageBodies,
   dedupeSnapshotBodies,
+  restoreHistoryPageBodies,
   restoreSnapshotBodies,
   restoreSubagentBodies,
 } from "./orchestrationV2DedupedBodies.ts";
@@ -192,5 +195,43 @@ describe("deduped snapshot bodies", () => {
       result: "done",
       promptOmitted: true,
     });
+  });
+
+  it("dedupes and restores matching subagent bodies on history pages", () => {
+    const taskItem = item("task-page", {
+      type: "subagent",
+      subagentId: subagent.id,
+      origin: "app_owned",
+      driver: "codex",
+      providerInstanceId: "codex",
+      childThreadId: null,
+      prompt: "do the task",
+      result: "final result",
+    });
+    const page = {
+      snapshotSequence: 5,
+      items: [
+        {
+          position: 0,
+          visibility: "local",
+          sourceThreadId: THREAD,
+          sourceItemId: taskItem.id,
+          item: taskItem,
+        },
+      ],
+      nextCursor: null,
+      hasMoreHistory: false,
+      subagents: [subagent],
+    } as unknown as OrchestrationV2ThreadHistoryPage;
+
+    const deduped = dedupeHistoryPageBodies(page);
+    expect(deduped.items[0]?.item).toMatchObject({
+      prompt: "",
+      result: null,
+      promptOmitted: true,
+      resultOmitted: true,
+    });
+    expect(restoreHistoryPageBodies(deduped)).toEqual(page);
+    expect(restoreHistoryPageBodies(page)).toBe(page);
   });
 });

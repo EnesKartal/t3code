@@ -127,12 +127,21 @@ const idTableBody = () => {
 
   return encodeBoundedJson({ ...snapshot, idTable: true });
 };
+const compactWireBody = () => {
+  const decodeBoundedJson = Schema.decodeSync(BoundedJson);
+
+  const snapshot = decodeBoundedJson(boundedBody(true));
+  const encodeBoundedJson = Schema.encodeSync(BoundedJson);
+
+  return encodeBoundedJson({ ...snapshot, idTable: true, compactWire: true });
+};
 
 describe("boundedThreadSnapshotLoader", () => {
   it.effect.each([
     ["an older server that ignores the opt-in", () => boundedBody(false)],
     ["a server that sends compact turnItems", () => boundedBody(true)],
     ["a server that also sends an ID table", idTableBody],
+    ["a server that also sends compactWire", compactWireBody],
   ] as const)("requests compact turnItems and loads %s", ([, body]) => {
     const urls: string[] = [];
     const fetchFn = ((input: RequestInfo | URL) => {
@@ -145,6 +154,7 @@ describe("boundedThreadSnapshotLoader", () => {
       const result = yield* loader.load(PREPARED, THREAD_ID);
       expect(new URL(urls[0]!).searchParams.get("compactTurnItems")).toBe("1");
       expect(new URL(urls[0]!).searchParams.get("compactIds")).toBe("1");
+      expect(new URL(urls[0]!).searchParams.get("compactWire")).toBe("1");
       expect(result._tag).toBe("present");
       if (result._tag !== "present") return;
       expect(result.snapshot.projection.turnItems.map((item) => String(item.id))).toEqual([

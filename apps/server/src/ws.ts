@@ -184,11 +184,14 @@ import {
   THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
 } from "./orchestration-v2/threadHistoryPaging.ts";
 import {
+  compactDomainEventForWire,
+  compactThreadProjectionForWire,
   makeLiveBodyDeduper,
   projectDomainEventForWire,
   projectThreadProjectionForWire,
   threadStreamEventItem,
 } from "./orchestration-v2/WireProjection.ts";
+import { omitLocalVisibleTurnItems } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
@@ -962,13 +965,22 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     readonly acceptDedupedBodies?: boolean;
     readonly acceptCompactIds?: boolean;
     readonly acceptTextDeltas?: boolean;
+    readonly acceptCompactWire?: boolean;
   }) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const dedupeBodies = input.acceptDedupedBodies === true;
     const textDeltas = input.acceptTextDeltas === true;
+    const compactWire = input.acceptCompactWire === true;
     // Replay, snapshot, and live tail share one encoder and deduper: each must see every delivered record.
     const withLiveDedupe = <E, R>(stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>) => {
-      const withDeltas = textDeltas ? withLiveTextDeltas(stream) : stream;
+      const compacted = compactWire
+        ? Stream.map(stream, (item) => {
+            if (item.kind !== "event") return item;
+            const event = compactDomainEventForWire(item.event);
+            return event === item.event ? item : { ...item, event };
+          })
+        : stream;
+      const withDeltas = textDeltas ? withLiveTextDeltas(compacted) : compacted;
       return dedupeBodies
         ? Stream.suspend(() => Stream.map(withDeltas, makeLiveBodyDeduper()))
         : withDeltas;
@@ -1048,6 +1060,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           ? threadManagement.getThreadSnapshotWindow(input.threadId, {
               rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
               deferWork: input.acceptDeferredWork === true,
+              pruneOffWindowMessages: compactWire,
               userTurnLimit: THREAD_HISTORY_PAGE_POLICY.maxUserTurns,
             })
           : threadManagement.getThreadSnapshot(input.threadId)
@@ -1068,13 +1081,16 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
             compactTurnItems: input.acceptCompactTurnItems === true,
             dedupeBodies,
             compactIds: input.acceptCompactIds === true,
+            compactWire,
           })
         : (() => {
-            const projection = projectThreadProjectionForWire(snapshot.projection);
+            const projected = projectThreadProjectionForWire(snapshot.projection);
+            const slimmed = compactWire ? compactThreadProjectionForWire(projected) : projected;
             return {
               kind: "snapshot" as const,
               snapshotSequence,
-              projection: dedupeBodies ? dedupeSnapshotBodies(projection) : projection,
+              projection: dedupeBodies ? dedupeSnapshotBodies(slimmed) : slimmed,
+              ...(compactWire ? { compactWire: true as const } : {}),
             };
           })();
       return rpcInitialItems([snapshotItem]).pipe(
@@ -2275,22 +2291,25 @@ export const layerWsRpc = (
             { worktreePath: input.worktreePath },
             "Failed to load the worktree's threads",
           ).pipe(Effect.map(({ threads }) => ({ threadIds: threads.map((thread) => thread.id) }))),
-        [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (input) =>
-          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
+        [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (input) => {
+          const compactWire = input.acceptCompactWire === true;
+          return Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(
               // Bound compatibility snapshots so pre-pagination clients cannot materialize unlimited transcripts.
               threadManagement
                 .getThreadSnapshotWindow(input.threadId, {
                   rowLimit: THREAD_HISTORY_SNAPSHOT_ROW_LIMIT,
+                  pruneOffWindowMessages: compactWire,
                 })
                 .pipe(
-                  Effect.map(
-                    (snapshot) =>
-                      buildBoundedThreadProjection({
-                        projection: projectThreadProjectionForWire(snapshot.projection),
-                        snapshotSequence: snapshot.snapshotSequence,
-                      }).projection,
-                  ),
+                  Effect.map((snapshot) => {
+                    const bounded = buildBoundedThreadProjection({
+                      projection: projectThreadProjectionForWire(snapshot.projection),
+                      snapshotSequence: snapshot.snapshotSequence,
+                      pruneOffWindowMessages: compactWire,
+                    }).projection;
+                    return compactWire ? compactThreadProjectionForWire(bounded) : bounded;
+                  }),
                   Effect.mapError(
                     (cause) =>
                       new OrchestrationV2GetThreadProjectionError({
@@ -2301,7 +2320,8 @@ export const layerWsRpc = (
                   ),
                 ),
             ),
-          ),
+          );
+        },
         [ORCHESTRATION_V2_WS_METHODS.launchThread]: (input) =>
           Effect.annotateCurrentSpan({
             "orchestration_v2.command_id": input.commandId,
@@ -2374,10 +2394,28 @@ export const layerWsRpc = (
                             Effect.ignore,
                           ),
                   ),
-                  Effect.map((result) => ({
-                    ...result,
-                    projection: projectThreadProjectionForWire(result.projection),
-                  })),
+                  Effect.map((result) => {
+                    const compactWire = input.acceptCompactWire === true;
+                    const projected = projectThreadProjectionForWire(result.projection);
+                    const slimmed = compactWire
+                      ? compactThreadProjectionForWire(projected)
+                      : projected;
+                    const deduped =
+                      input.acceptDedupedBodies === true ? dedupeSnapshotBodies(slimmed) : slimmed;
+                    const compactProjection =
+                      input.acceptCompactTurnItems === true
+                        ? omitLocalVisibleTurnItems(deduped)
+                        : null;
+                    return {
+                      ...result,
+                      projection: compactProjection ?? deduped,
+                      ...(compactProjection === null
+                        ? {}
+                        : { turnItemsOmitLocalVisible: true as const }),
+                      ...(input.acceptCompactIds === true ? { idTable: true as const } : {}),
+                      ...(compactWire ? { compactWire: true as const } : {}),
+                    };
+                  }),
                   Effect.catchTags({
                     AttachmentClaimError: (cause) =>
                       new OrchestrationV2ThreadLaunchError({

@@ -32,6 +32,7 @@ import {
   type UploadChatAttachment,
   type GuestMessageId,
 } from "@t3tools/contracts";
+import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -405,7 +406,7 @@ const dispatchMessage = Effect.fn("EnvironmentCommands.dispatchMessage")(functio
 });
 
 const getProjection = (threadId: ThreadId) =>
-  request(ORCHESTRATION_V2_WS_METHODS.getThreadProjection, { threadId });
+  request(ORCHESTRATION_V2_WS_METHODS.getThreadProjection, { threadId, acceptCompactWire: true });
 
 const persistAttachments = Effect.fn("EnvironmentCommands.persistAttachments")(function* (
   threadId: ThreadId,
@@ -883,7 +884,19 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         ...(context ? { context } : {}),
         attachments,
       },
-    });
+      acceptCompactTurnItems: true,
+      acceptDedupedBodies: true,
+      acceptCompactIds: true,
+      acceptCompactWire: true,
+    }).pipe(
+      Effect.map(({ turnItemsOmitLocalVisible, ...result }) => ({
+        ...result,
+        projection: boundedSnapshotProjection({
+          projection: result.projection,
+          turnItemsOmitLocalVisible,
+        }),
+      })),
+    );
     return yield* resend ? resendAfterSocketLoss(launch) : launch;
   }
 

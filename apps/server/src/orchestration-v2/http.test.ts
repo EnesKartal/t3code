@@ -1,22 +1,36 @@
 import {
   AuthSessionId,
   type AuthEnvironmentScope,
+  CheckpointId,
+  CheckpointScopeId,
   EnvironmentAuthenticatedAuth,
   EnvironmentAuthenticatedPrincipal,
   EnvironmentHttpApi,
   EnvironmentId,
   EventId,
+  MessageId,
+  NodeId,
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
   OrchestrationV2AppThread,
+  OrchestrationV2ConversationMessage,
   OrchestrationV2Run,
+  OrchestrationV2Subagent,
+  OrchestrationV2ThreadBoundedSnapshot,
   OrchestrationV2ThreadDetailSnapshot,
+  OrchestrationV2ThreadHistoryPage,
   OrchestrationV2TurnItem,
   OrchestrationV2ThreadTranscript,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  RunId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
+import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
+import { restoreHistoryPageBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import * as Effect from "effect/Effect";
 import * as Context from "effect/Context";
@@ -482,4 +496,334 @@ it.effect("leaves older settled threads out of the HTTP shell only when asked", 
       expect((yield* shell(`?omitOlderSettled=1&resumeFrom=${cursor}`)).threads).toHaveLength(26);
     }
   }),
+);
+
+const decodeRun = Schema.decodeEffect(OrchestrationV2Run);
+const decodeConversationMessage = Schema.decodeEffect(OrchestrationV2ConversationMessage);
+const decodeSubagent = Schema.decodeEffect(OrchestrationV2Subagent);
+const decodeTurnItem = Schema.decodeUnknownEffect(OrchestrationV2TurnItem);
+const decodeBoundedSnapshot = Schema.decodeUnknownEffect(
+  Schema.toCodecJson(OrchestrationV2ThreadBoundedSnapshot),
+);
+const decodeHistoryPage = Schema.decodeUnknownEffect(
+  Schema.toCodecJson(OrchestrationV2ThreadHistoryPage),
+);
+
+it.effect(
+  "applies compactWire and dedupeBodies on bounded and history endpoints only when asked",
+  () =>
+    Effect.gen(function* () {
+      const { eventSink, handler } = yield* serveOrchestrationHttp(() => true);
+      const runId = RunId.make("run-compact");
+      const userMessageId = MessageId.make("msg-compact-user");
+      const subagentId = NodeId.make("sub-compact");
+      const runningRun = yield* decodeRun({
+        id: runId,
+        threadId: thread.id,
+        ordinal: 1,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        providerThreadId: null,
+        userMessageId,
+        rootNodeId: null,
+        activeAttemptId: null,
+        status: "running",
+        requestedAt: now,
+        startedAt: now,
+        completedAt: null,
+        checkpointId: null,
+        contextHandoffId: null,
+      });
+      const userMsg = yield* decodeConversationMessage({
+        id: userMessageId,
+        threadId: thread.id,
+        runId,
+        nodeId: null,
+        role: "user",
+        text: "Run a long turn",
+        attachments: [],
+        streaming: false,
+        createdBy: "user",
+        creationSource: "web",
+        createdAt: now,
+        updatedAt: now,
+      });
+      const subagentRecord = yield* decodeSubagent({
+        id: subagentId,
+        threadId: thread.id,
+        runId,
+        parentNodeId: NodeId.make("node-root"),
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerThreadId: null,
+        childThreadId: null,
+        nativeTaskRef: {
+          driver: ProviderDriverKind.make("codex"),
+          nativeId: "native-task-1",
+          strength: "strong",
+        },
+        prompt: "Prompt ".repeat(400),
+        title: "Inspect history",
+        model: null,
+        status: "completed",
+        result: "Result ".repeat(500),
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      });
+      const nativeRef = {
+        driver: ProviderDriverKind.make("codex"),
+        nativeId: "toolu_compact",
+        strength: "strong" as const,
+      };
+      const offWindowMessages = yield* Effect.forEach(
+        Array.from({ length: 20 }, (_, index) => index),
+        (index) => {
+          const msgId = MessageId.make(`msg-early-${index}`);
+          const at = DateTime.makeUnsafe(Date.UTC(2026, 8, 29, 0, 0, index + 1));
+          return Effect.all({
+            message: decodeConversationMessage({
+              id: msgId,
+              threadId: thread.id,
+              runId,
+              nodeId: null,
+              role: "assistant",
+              text: `Early assistant step ${index}: ${"x".repeat(400)}`,
+              attachments: [],
+              streaming: false,
+              createdBy: "agent",
+              creationSource: "provider",
+              createdAt: at,
+              updatedAt: at,
+            }),
+            item: decodeTurnItem({
+              id: TurnItemId.make(`item-early-${index}`),
+              threadId: thread.id,
+              runId,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: nativeRef,
+              parentItemId: null,
+              ordinal: index + 1,
+              status: "completed",
+              title: null,
+              type: "assistant_message",
+              messageId: msgId,
+              text: `Early assistant step ${index}: ${"x".repeat(400)}`,
+              streaming: false,
+              startedAt: at,
+              completedAt: at,
+              updatedAt: at,
+            }),
+          });
+        },
+      );
+      const subagentTurnItem = yield* decodeTurnItem({
+        id: TurnItemId.make("item-sub-compact"),
+        threadId: thread.id,
+        runId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: nativeRef,
+        parentItemId: null,
+        ordinal: 21,
+        status: "completed",
+        title: "Inspect history",
+        type: "subagent",
+        subagentId,
+        origin: "app_owned",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        childThreadId: null,
+        prompt: subagentRecord.prompt,
+        result: subagentRecord.result,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      });
+      const checkpointTurnItem = yield* decodeTurnItem({
+        id: TurnItemId.make("item-cp-compact"),
+        threadId: thread.id,
+        runId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: nativeRef,
+        parentItemId: null,
+        ordinal: 22,
+        status: "completed",
+        title: null,
+        type: "checkpoint",
+        checkpointId: CheckpointId.make("cp-compact"),
+        scopeId: CheckpointScopeId.make("scope-compact"),
+        files: Array.from({ length: 10 }, (_, index) => ({
+          path: `src/file-${index}.ts`,
+          kind: "modified",
+          additions: 2,
+          deletions: 1,
+        })),
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      });
+      const trailingCommands = yield* Effect.forEach(
+        Array.from({ length: 85 }, (_, index) => index),
+        (index) =>
+          decodeTurnItem({
+            id: TurnItemId.make(`item-tail-${index}`),
+            threadId: thread.id,
+            runId,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: nativeRef,
+            parentItemId: null,
+            ordinal: 30 + index,
+            status: "completed",
+            title: null,
+            type: "command_execution",
+            input: `echo ${index}`,
+            exitCode: 0,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+          }),
+      );
+
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("ev-run"),
+            type: "run.created",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: runningRun,
+          },
+          {
+            id: EventId.make("ev-user-msg"),
+            type: "message.updated",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: userMsg,
+          },
+          {
+            id: EventId.make("ev-sub-rec"),
+            type: "subagent.updated",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: subagentRecord,
+          },
+          ...offWindowMessages.flatMap(({ message, item }, index) => [
+            {
+              id: EventId.make(`ev-m-${index}`),
+              type: "message.updated" as const,
+              threadId: thread.id,
+              occurredAt: now,
+              payload: message,
+            },
+            {
+              id: EventId.make(`ev-i-${index}`),
+              type: "turn-item.updated" as const,
+              threadId: thread.id,
+              occurredAt: now,
+              payload: item,
+            },
+          ]),
+          {
+            id: EventId.make("ev-sub-item"),
+            type: "turn-item.updated",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: subagentTurnItem,
+          },
+          {
+            id: EventId.make("ev-cp-item"),
+            type: "turn-item.updated",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: checkpointTurnItem,
+          },
+          ...trailingCommands.map((item, index) => ({
+            id: EventId.make(`ev-tail-${index}`),
+            type: "turn-item.updated" as const,
+            threadId: thread.id,
+            occurredAt: now,
+            payload: item,
+          })),
+        ],
+      });
+
+      const getJson = (path: string) =>
+        Effect.promise(async () => {
+          const response = await handler(
+            new Request(`http://localhost${path}`, {
+              headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+            }),
+          );
+          expect(response.status).toBe(200);
+          const text = await response.text();
+          return { text, json: JSON.parse(text) as Record<string, unknown> };
+        });
+
+      const legacyBounded = yield* getJson(
+        `/api/orchestration/threads/${thread.id}/bounded?compactTurnItems=1`,
+      );
+      const compactBounded = yield* getJson(
+        `/api/orchestration/threads/${thread.id}/bounded?compactTurnItems=1&dedupeBodies=1&compactIds=1&compactWire=1`,
+      );
+      expect(legacyBounded.json).not.toHaveProperty("cw");
+      expect(compactBounded.json.cw).toBe(1);
+      expect(Array.isArray(compactBounded.json.ids)).toBe(true);
+      expect(compactBounded.text.length).toBeLessThan(legacyBounded.text.length * 0.6);
+
+      const decodedLegacyBounded = yield* decodeBoundedSnapshot(legacyBounded.json);
+      const decodedCompactBounded = yield* decodeBoundedSnapshot(compactBounded.json);
+      expect(decodedLegacyBounded.projection.messages.length).toBe(21);
+      // Prunes off-window completed assistant messages while keeping user prompt + latest assistant.
+      expect(decodedCompactBounded.projection.messages.map((message) => message.id)).toEqual([
+        userMessageId,
+        MessageId.make("msg-early-19"),
+      ]);
+      const restoredBounded = boundedSnapshotProjection(decodedCompactBounded);
+      expect(restoredBounded.visibleTurnItems).toHaveLength(
+        decodedLegacyBounded.projection.visibleTurnItems.length,
+      );
+      expect(restoredBounded.turnItems).toHaveLength(restoredBounded.visibleTurnItems.length);
+
+      const cursor = decodedCompactBounded.historyCursor!;
+      const legacyHistory = yield* getJson(
+        `/api/orchestration/threads/${thread.id}/history?cursor=${encodeURIComponent(cursor)}`,
+      );
+      const compactHistory = yield* getJson(
+        `/api/orchestration/threads/${thread.id}/history?cursor=${encodeURIComponent(cursor)}&dedupeBodies=1&compactIds=1&compactWire=1`,
+      );
+      expect(legacyHistory.json).not.toHaveProperty("cw");
+      expect(compactHistory.json.cw).toBe(1);
+      expect(compactHistory.text.length).toBeLessThan(legacyHistory.text.length * 0.7);
+
+      const decodedCompactHistory = yield* decodeHistoryPage(compactHistory.json);
+      const restoredHistory = restoreHistoryPageBodies(decodedCompactHistory);
+      const historySubagent = restoredHistory.items.find(
+        (row) => row.item.type === "subagent",
+      )?.item;
+      expect(historySubagent?.type).toBe("subagent");
+      if (historySubagent?.type === "subagent") {
+        expect(historySubagent.prompt).toBe("");
+        expect(historySubagent.resultOmitted).toBeUndefined();
+        expect(historySubagent.result).toBe(restoredHistory.subagents?.[0]?.result);
+        expect(Buffer.byteLength(historySubagent.result ?? "")).toBeLessThanOrEqual(512);
+      }
+      const historyCheckpoint = restoredHistory.items.find(
+        (row) => row.item.type === "checkpoint",
+      )?.item;
+      expect(historyCheckpoint).toMatchObject({
+        type: "checkpoint",
+        files: [],
+        filesTotal: { count: 10, additions: 20, deletions: 10 },
+      });
+    }),
 );
