@@ -77,8 +77,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 export const ASSET_ROUTE_PREFIX = "/api/assets";
 
 const ASSET_TOKEN_TTL_MS = 60 * 60 * 1000;
-const PROJECT_FAVICON_TOKEN_BUCKET_MS = 30 * 60 * 1000;
-const HTML_ATTACHMENT_TOKEN_BUCKET_MS = 30 * 60 * 1000;
+const IMMUTABLE_ASSET_TOKEN_BUCKET_MS = 30 * 60 * 1000;
 const PROJECT_FAVICON_VERSION_PREFIX = "v";
 const PROJECT_FAVICON_ICNS_MIN_SIZE = 96;
 const INLINE_VIDEO_MIME_TYPE_PATTERN = /^video\/[\w!#$&^.+-]+$/i;
@@ -211,6 +210,14 @@ const AssetClaimsSchema = Schema.Union([
   }),
 ]);
 type AssetClaims = typeof AssetClaimsSchema.Type;
+const BUCKETED_IMMUTABLE_ASSET_KINDS: ReadonlySet<AssetClaims["kind"]> = new Set([
+  "project-favicon",
+  "project-favicon-external",
+  "attachment",
+  "tool-output-image",
+  "native-app-icon",
+  "environment-theme-background",
+]);
 
 const AssetClaimsJson = Schema.fromJsonString(AssetClaimsSchema);
 const decodeAssetClaims = Schema.decodeUnknownOption(AssetClaimsJson);
@@ -938,6 +945,12 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       break;
     }
     case "environment-theme-background": {
+      const config = yield* ServerConfig.ServerConfig;
+      const themesDir = yield* fileSystem
+        .realPath(config.environmentThemesDir)
+        .pipe(Effect.orElseSucceed(() => null));
+      const background =
+        themesDir === null ? null : findThemeBackground(themesDir, input.resource.themeId);
       // Published themes go to every client, so any client may read their backgrounds.
       claims = {
         version: 1,
@@ -945,7 +958,10 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
         themeId: input.resource.themeId,
         expiresAt,
       };
-      fileName = `${input.resource.themeId}-background`;
+      fileName =
+        background === null
+          ? `${input.resource.themeId}-background`
+          : `v${background.revision}-${input.resource.themeId}-background`;
       break;
     }
     case "native-app-icon": {
@@ -985,17 +1001,11 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
     }
   }
 
-  if (claims.kind === "project-favicon" || claims.kind === "project-favicon-external") {
+  if (BUCKETED_IMMUTABLE_ASSET_KINDS.has(claims.kind)) {
     const issuedAt = yield* Clock.currentTimeMillis;
     expiresAt =
-      (Math.floor(issuedAt / PROJECT_FAVICON_TOKEN_BUCKET_MS) + 2) *
-      PROJECT_FAVICON_TOKEN_BUCKET_MS;
-    claims = { ...claims, expiresAt };
-  }
-  if (claims.kind === "attachment" && claims.mimeType === "text/html") {
-    // Stable URLs let immutable HTML reloads hit the cache; image retries need fresh URLs.
-    expiresAt =
-      Math.ceil(expiresAt / HTML_ATTACHMENT_TOKEN_BUCKET_MS) * HTML_ATTACHMENT_TOKEN_BUCKET_MS;
+      (Math.floor(issuedAt / IMMUTABLE_ASSET_TOKEN_BUCKET_MS) + 2) *
+      IMMUTABLE_ASSET_TOKEN_BUCKET_MS;
     claims = { ...claims, expiresAt };
   }
   const encodedPayload = base64UrlEncode(encodeAssetClaims(claims));

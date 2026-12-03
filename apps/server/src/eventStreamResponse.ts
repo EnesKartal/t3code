@@ -29,8 +29,8 @@ export const eventStreamResponse = <A>(
     data.pipe(Stream.merge(heartbeat, { haltStrategy: "left" }), Stream.encodeText),
     {
       contentType: "text/event-stream",
-      // no-transform keeps the compression middleware from buffering the stream.
-      headers: { "cache-control": "no-store, no-transform", "x-accel-buffering": "no" },
+      // NodeHttpCompression flushes each chunk immediately, so SSE can compress without buffering.
+      headers: { "cache-control": "no-store", "x-accel-buffering": "no" },
     },
   );
 };

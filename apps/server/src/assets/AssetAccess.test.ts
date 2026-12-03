@@ -14,6 +14,7 @@ import {
 import { PROJECT_FAVICON_FALLBACK_MARKER } from "@t3tools/shared/projectFavicon";
 import { MCP_APP_MAX_HTML_BYTES } from "@t3tools/shared/mcpApp";
 import { describe, expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -22,7 +23,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClientRequest, HttpClientResponse, HttpServerResponse } from "effect/http";
+import { HttpClientRequest, HttpClientResponse, HttpRouter, HttpServerResponse } from "effect/http";
 import { vi } from "vite-plus/test";
 
 import * as AssetSigner from "./AssetSigner.ts";
@@ -34,7 +35,7 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
-import { assetFileResponse } from "../http.ts";
+import { assetFileResponse, layerAssetRoute } from "../http.ts";
 import { ASSET_ROUTE_PREFIX, issueAssetUrl, readMcpAppHtml, resolveAsset } from "./AssetAccess.ts";
 import * as NativeAppIconResolver from "./NativeAppIconResolver.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -2235,4 +2236,203 @@ describe("AssetAccess", () => {
       ),
     );
   });
+
+  it.effect(
+    "forwards conditional validators and returns upstream 304 without requiring content-type",
+    () => {
+      const seenHeaders: Array<Readonly<Record<string, string>>> = [];
+      let upstreamResponse = new Response(null, { status: 304 });
+      // A GitHub user-attachment URL has no file extension, so a 304 without content-type would
+      // previously fail with 415 before returning Not Modified.
+      const attachmentUrl =
+        "https://github.com/user-attachments/assets/1a1842fb-6383-492f-873c-57aa0033fa6c";
+      const layerDrivers = Layer.succeed(BuiltInDrivers.SourceControlDrivers, [
+        {
+          driver: { kind: gitHubMedia.kind, definition: gitHubMedia },
+          instance: fakeSourceControlDriverInstance(gitHubMedia.kind, {
+            pullRequests: null,
+            fetchMedia: (request) =>
+              Effect.sync(() => {
+                seenHeaders.push(request.headers);
+                return HttpClientResponse.fromWeb(
+                  HttpClientRequest.get(request.url),
+                  upstreamResponse,
+                );
+              }),
+          }),
+        },
+      ]);
+      return Effect.gen(function* () {
+        upstreamResponse = new Response(null, {
+          status: 304,
+          headers: {
+            etag: '"gh-v1"',
+            "last-modified": "Mon, 01 Jan 2026 00:00:00 GMT",
+            "cache-control": "private, max-age=120",
+          },
+        });
+        const revalidated = yield* sourceControlMediaResponse(
+          { url: attachmentUrl, cwd: "/repo", repository: "owner/repo", expiresAt: 3_600_000 },
+          {
+            "if-none-match": '"gh-v1"',
+            "if-modified-since": "Mon, 01 Jan 2026 00:00:00 GMT",
+            cookie: "secret-cookie",
+          },
+        );
+        expect(seenHeaders.at(-1)).toEqual({
+          "if-none-match": '"gh-v1"',
+          "if-modified-since": "Mon, 01 Jan 2026 00:00:00 GMT",
+        });
+        expect(revalidated.status).toBe(304);
+        expect(revalidated.headers["etag"]).toBe('"gh-v1"');
+        expect(revalidated.headers["last-modified"]).toBe("Mon, 01 Jan 2026 00:00:00 GMT");
+        // User-attachment URLs are immutable, so fresh 304 keeps the signed URL's lifetime.
+        expect(revalidated.headers["cache-control"]).toBe("private, max-age=3600");
+        expect(revalidated.headers["x-content-type-options"]).toBe("nosniff");
+
+        const mutableRevalidated = yield* sourceControlMediaResponse(
+          {
+            url: "https://raw.githubusercontent.com/owner/repo/main/shot.png",
+            cwd: "/repo",
+            repository: "owner/repo",
+            expiresAt: 3_600_000,
+          },
+          { "if-none-match": '"gh-v1"' },
+        );
+        expect(mutableRevalidated.status).toBe(304);
+        expect(mutableRevalidated.headers["cache-control"]).toBe("private, max-age=120");
+
+        upstreamResponse = new Response(null, {
+          status: 304,
+          headers: { etag: '"gh-v1"', "cache-control": "no-store" },
+        });
+        const noStore = yield* sourceControlMediaResponse(
+          { url: attachmentUrl, cwd: "/repo", repository: "owner/repo", expiresAt: 3_600_000 },
+          { "if-none-match": '"gh-v1"' },
+        );
+        expect(noStore.status).toBe(304);
+        expect(noStore.headers["cache-control"]).toBe("private, no-store");
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerTest,
+            layerDrivers,
+            Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
+          ),
+        ),
+      );
+    },
+  );
+
+  it.effect("keeps signed URLs for immutable assets stable within each 30-minute bucket", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      yield* fs.makeDirectory(config.attachmentsDir, { recursive: true });
+      yield* fs.makeDirectory(config.environmentThemesDir, { recursive: true });
+      const pngId = "thread-1-00000000-0000-4000-8000-000000000091";
+      const htmlId = "thread-1-00000000-0000-4000-8000-000000000092-html";
+      const themeBgPath = path.join(config.environmentThemesDir, "frieren.png");
+      yield* fs.writeFile(path.join(config.attachmentsDir, `${pngId}.png`), screenshotPng);
+      yield* fs.writeFileString(path.join(config.attachmentsDir, `${htmlId}.html`), "<p>ok</p>");
+      yield* fs.writeFile(themeBgPath, screenshotPng);
+
+      const resources = [
+        { _tag: "attachment", attachmentId: pngId },
+        { _tag: "attachment", attachmentId: htmlId, disposition: "inline" },
+        {
+          _tag: "tool-output-image",
+          threadId: screenshotItem.threadId,
+          itemId: screenshotItem.id,
+          index: 0,
+        },
+        { _tag: "native-app-icon", app: { _tag: "app-path", path: "/Applications/Cursor.app" } },
+        { _tag: "environment-theme-background", themeId: "frieren" },
+      ] as const;
+
+      const mintAll = Effect.forEach(resources, (resource) => issueAssetUrl({ resource }));
+      const atStart = yield* mintAll;
+      for (const issued of atStart) {
+        expect(issued.expiresAt).toBe(60 * 60 * 1000);
+      }
+
+      yield* TestClock.adjust("15 minutes");
+      const midBucket = yield* mintAll;
+      expect(midBucket).toEqual(atStart);
+
+      yield* TestClock.adjust("14 minutes");
+      const nearEnd = yield* mintAll;
+      expect(nearEnd).toEqual(atStart);
+
+      // Replacing a theme background immediately rotates its URL inside the same bucket.
+      yield* fs.writeFile(themeBgPath, new Uint8Array([...screenshotPng, 1, 2, 3]));
+      const updatedTheme = yield* issueAssetUrl({
+        resource: { _tag: "environment-theme-background", themeId: "frieren" },
+      });
+      expect(updatedTheme.expiresAt).toBe(atStart[4]!.expiresAt);
+      expect(updatedTheme.relativeUrl).not.toBe(atStart[4]!.relativeUrl);
+
+      // Crossing the 30-minute bucket boundary rotates every immutable URL together.
+      yield* TestClock.adjust("1 minute");
+      const nextBucket = yield* mintAll;
+      for (let index = 0; index < resources.length; index += 1) {
+        expect(nextBucket[index]!.expiresAt).toBe(90 * 60 * 1000);
+        expect(nextBucket[index]!.relativeUrl).not.toBe(atStart[index]!.relativeUrl);
+      }
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("serves byte-backed assets with weak ETag, HEAD metadata, and 304 Not Modified", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const clock = yield* Clock.Clock;
+        const shared = yield* Layer.build(
+          Layer.mergeAll(
+            layerTest,
+            Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
+            Layer.succeed(Clock.Clock, clock),
+          ),
+        );
+        const issued = yield* issueAssetUrl({
+          resource: {
+            _tag: "tool-output-image",
+            threadId: screenshotItem.threadId,
+            itemId: screenshotItem.id,
+            index: 0,
+          },
+        }).pipe(Effect.provide(shared));
+
+        const { handler, dispose } = HttpRouter.toWebHandler(
+          layerAssetRoute.pipe(Layer.provideMerge(Layer.succeedContext(shared))),
+          { disableLogger: true },
+        );
+        yield* Effect.addFinalizer(() => Effect.promise(dispose));
+
+        const url = `http://localhost${issued.relativeUrl}`;
+        const initial = yield* Effect.promise(() => handler(new Request(url)));
+        expect(initial.status).toBe(200);
+        expect(initial.headers.get("content-type")).toBe("image/png");
+        const etag = initial.headers.get("etag");
+        expect(etag).toMatch(/^W\/"b-[0-9a-f]{32}"$/);
+        expect(new Uint8Array(yield* Effect.promise(() => initial.arrayBuffer()))).toEqual(
+          screenshotPng,
+        );
+
+        const head = yield* Effect.promise(() => handler(new Request(url, { method: "HEAD" })));
+        expect(head.status).toBe(200);
+        expect(head.headers.get("etag")).toBe(etag);
+        expect(head.headers.get("content-length")).toBe(String(screenshotPng.byteLength));
+        expect(yield* Effect.promise(() => head.text())).toBe("");
+
+        const unchanged = yield* Effect.promise(() =>
+          handler(new Request(url, { headers: { "if-none-match": etag! } })),
+        );
+        expect(unchanged.status).toBe(304);
+        expect(unchanged.headers.get("etag")).toBe(etag);
+        expect(unchanged.headers.get("vary")).toBe("Accept-Encoding");
+        expect(yield* Effect.promise(() => unchanged.text())).toBe("");
+      }),
+    ),
+  );
 });
